@@ -17,11 +17,11 @@ import { QdrantVectorStore } from "@langchain/qdrant";
 
 
 
-
+// Parse the incoming request
 
 export async function POST(request: NextRequest){
   try {
-    const formData = await request.formData() ; // The endpoint expects a multipart/form-data POST with one of: file, text, or url, plus type and userId.
+    const formData = await request.formData() ;
 
     const file = formData.get("file") as File ;
     const type = formData.get("type") as string ;
@@ -30,14 +30,17 @@ export async function POST(request: NextRequest){
     const filename = formData.get("filename") as string ;
     const url = formData.get("url") as string ; 
 
+// The endpoint expects a multipart/form-data POST with one of: file, text, or url, plus type and userId.
     if(!type || (!file && !textContent && !url) || !userId ){
       return NextResponse.json(
         {
         error:"Type, userId and either file or text content , or URL are required ",
       },
-      {status: 400 } ,
+      {status: 400 } , // validate inputs
      ) ;
     }
+
+// load document from the correct sources 
 
     let docs: Document[] = [] ;
 
@@ -60,7 +63,7 @@ export async function POST(request: NextRequest){
       docs = [new Document({pageContent: textContent})] ; 
     }
     // handle files
-    else if(file){
+    else if(file){ // convert file to a Buffer , write to a temp file(/temp/<filename>) , then choose loader based on type(PDFloader , CSVloaderm, TextLoader)
       const bytes = await file.arrayBuffer() ;
       const buffer = Buffer.from(bytes) ;
       const tempPath = path.join("/tmp", file.name) ;
@@ -78,30 +81,33 @@ export async function POST(request: NextRequest){
     docs = await loader.load() ;
     await unlink(tempPath) ; 
     }
-  // splitting documents
+// splitting documents into chunks - this turns the pageContent blobs into many overlapping chunks so retrieval can find relevant pieces.
   const textSplitter = new RecursiveCharacterTextSplitter({
     chunkSize: 1000,
     chunkOverlap: 400 ,
   }) ;
   
   const splitDocs = await textSplitter.splitDocuments(docs) ;
-
-  // include userID in the document metadata
+  
+// Attach metadata(userId , filename) -  ensures every chunks carries userId (so later you can filter by owner) and filename 
   const docsWithMetadata = splitDocs.map( (doc) => ({
-    ...doc,
+    ...doc, // pageContent: doc.pageContent
     metadata: {...doc.metadata, userId, filename} ,
   })) ;
 
+// Create embeddings - uses Google GenAI embedding model to convert text chunks into vectors 
   const embeddings = new GoogleGenerativeAIEmbeddings({
     model: "text-embedding-004",
     taskType: TaskType.RETRIEVAL_DOCUMENT,
   }) ;
 
+// Write to Qdrant- stores vectors + metadata in Qdrant 
   await QdrantVectorStore.fromDocuments(docsWithMetadata, embeddings, {
     url: process.env.QDRANT_URL ,
     collectionName: `` // fill it afterward 
   }) ;
 
+// return success
   return NextResponse.json({
     success: true ,
     chunks: docsWithMetadata.length ,
